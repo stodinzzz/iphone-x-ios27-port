@@ -19,4 +19,6 @@
 #define HAKIOS_TOUCH_DOWN DARWIN_TOUCH_DOWN
 #define HAKIOS_TOUCH_UP   DARWIN_TOUCH_UP
 #define HAKIOS_TOUCH_MOVE DARWIN_TOUCH_MOVE
+#define HAKIOS_BUTTON_DOWN DARWIN_BUTTON_DOWN
+#define HAKIOS_BUTTON_UP   DARWIN_BUTTON_UP
 #define hakios_touch_post(type, finger, x, y) darwin_touch_post((type), (finger), (x), (y))
