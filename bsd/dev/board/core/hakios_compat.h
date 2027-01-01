@@ -5,10 +5,15 @@
 #pragma once
 
 #include "log.h"
+#include "board.h"
+#include <kern/thread.h>
 #include <sys/board/input.h>
 
 #define HAKIOS_DEFINE_SAY(x)   /* hakios logs through darwin_say, always on */
 #define say(...) darwin_say(__VA_ARGS__)
+
+/* their board accessor -> ours (struct hakios_board -> struct darwin_board via token macro) */
+#define hakios_board darwin_board
 
 /* touch event types of the sashayop1 drivers -> this tree's DARWIN_TOUCH_* */
 #define HAKIOS_TOUCH_DOWN DARWIN_TOUCH_DOWN
