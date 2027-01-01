@@ -1,3 +1,4 @@
+#include "hakios_compat.h"
 /*
  * Read-only USB Bulk Block Device (/dev/ublk0, /dev/rublk0) over Synopsys DWC2 OTG
  * (/arm-io/usb-complex/usb-device on Apple T8015 / iPhone X).
