@@ -1,0 +1,15 @@
+# Apple binaries — NEVER commit (copyright)
+*.ipsw
+*.im4p
+kernelcache*
+DeviceTree*
+rootfs*
+*.dmg
+
+# local reference clones
+refs/
+
+# build artifacts
+build/
+*.o
+*.a
