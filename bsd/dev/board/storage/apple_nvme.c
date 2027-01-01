@@ -37,6 +37,7 @@
 
 #include "board.h"
 #include "kernel.h"
+#include "hakios_compat.h"
 #include "log.h"
 
 HAKIOS_DEFINE_SAY(true)

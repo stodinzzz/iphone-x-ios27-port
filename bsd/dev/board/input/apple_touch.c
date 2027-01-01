@@ -25,6 +25,7 @@
 
 #include "board.h"
 #include "kernel.h"
+#include "hakios_compat.h"
 #include "log.h"
 #include "apple_touch_fw.h"
 

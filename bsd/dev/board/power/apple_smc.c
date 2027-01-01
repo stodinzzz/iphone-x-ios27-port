@@ -1,3 +1,12 @@
+#include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <mach/mach_types.h>
+#include <mach/vm_types.h>
+#include <libkern/libkern.h>
+#include "kernel.h"
+#include "hakios_compat.h"
+#include "board.h"
 	 *   gpio[58] (active-low, d2422[0x1076] bit 1): Side / Power / Lock button
 	 *   gpio[59] (active-low, d2422[0x1076] bit 0): Volume Down
 	 *   d2422[0x1076] bit 2 (0x04, active-low):     Volume Up
