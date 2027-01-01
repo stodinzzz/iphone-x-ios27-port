@@ -116,6 +116,11 @@ darwin_drivers_init(void)
 	}
 	/* what everything else reads */
 	darwin_input_init();           /* /dev/darwin-touch: the queue every source of touches and keys feeds */
+	if (CONFIG_TOUCH_APPLE_HIDSPI) { extern void hakios_apple_touch_init(void); hakios_apple_touch_init(); }
+	if (CONFIG_BUTTONS_APPLE_SMC)  { extern void hakios_apple_smc_init(void);  hakios_apple_smc_init(); }
+	if (CONFIG_APPLE_AGX)          { extern void hakios_apple_agx_init(void);  hakios_apple_agx_init(); }
+	if (CONFIG_APPLE_NVME_ANS2)    { extern void hakios_apple_nvme_init(void); hakios_apple_nvme_init(); }
+
 	if (CONFIG_IOKIT_HID_RESOURCE) {
 		darwin_hid_init();     /* /dev/darwin-hid: the HID devices programs make (bsd/dev/board/input/hid.c, MiniIOHIDResource.cpp) */
 	}

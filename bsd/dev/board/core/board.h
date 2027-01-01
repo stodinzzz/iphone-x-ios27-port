@@ -71,6 +71,11 @@ enum {
 	                                         * as redwood has it (bsd/dev/board/bluetooth/bt_wcn6750.c, bsd/dev/board/bluetooth/bt_host.c) */
 	DARWIN_HAS_CPUFREQ_SCMI = 1u << 16,     /* CPU performance queries via SCMI */
 	DARWIN_HAS_TOUCH_SYNAPTICS = 1u << 23,  /* a Synaptics TCM touch screen on SPI, wired as touch { } says (bsd/dev/board/input/synaptics.c) */
+	DARWIN_HAS_TOUCH_APPLE_HIDSPI = 1u << 25, /* iPhone X HIDSPI touch (BCM15951 'grape') (bsd/dev/board/input/apple_touch.c) */
+	DARWIN_HAS_GPU_AGX          = 1u << 26, /* Apple AGX G10P GPU, A11 (bsd/dev/board/gpu/apple_agx.c, gpu=1) */
+	DARWIN_HAS_NVME_ANS2        = 1u << 27, /* Apple ANS2 NVMe, A11 (bsd/dev/board/storage/apple_nvme.c) */
+	DARWIN_HAS_BUTTONS_SMC      = 1u << 28, /* iPhone X buttons via SMC/SPMI (bsd/dev/board/power/apple_smc.c) */
+	DARWIN_HAS_UBLK             = 1u << 29, /* USB gadget block device DWC2 (bsd/dev/board/virtio/ublk.c) */
 };
 
 /* how the panel's light is set (bsd/dev/board/video/backlight.c) */

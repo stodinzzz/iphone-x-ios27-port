@@ -24,4 +24,10 @@ config APFS_CHECK
 	help
 	  /dev/rvblk0 mounted and walked once, with what was found said (bsd/dev/board/storage/apfs_check.c).
 
+config APPLE_NVME_ANS2
+	bool "Apple ANS2 NVMe storage (A11 iPhone X)"
+	default y
+	help
+	  The iPhone X's internal NVMe (ANS2) (bsd/dev/board/storage/apple_nvme.c).
+
 endmenu

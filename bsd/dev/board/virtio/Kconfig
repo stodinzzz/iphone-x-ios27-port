@@ -21,4 +21,10 @@ config VIRTIO_BLK
 	help
 	  A virtio block device as /dev/rvblk0 (bsd/dev/board/storage/virtio_blk.c).
 
+config USB_UBLK
+	bool "USB gadget block device (Synopsys DWC2, for tethered rootfs)"
+	default y
+	help
+	  A USB block device served from the host over DWC2 PIO (bsd/dev/board/virtio/ublk.c), /dev/ublk0.
+
 endmenu

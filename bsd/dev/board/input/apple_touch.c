@@ -1,0 +1,1427 @@
+/*
+ * Apple iPhone X (D221AP / T8015) SPI multitouch controller driver.
+ *
+ * Live DT (/arm-io/spi1/multi-touch) uses:
+ *   - SPI1        ("spi-1,samsung", reg 0x2e404000, size 0x4000)
+ *   - GPIO        ("gpio,t8015",    reg 0x33100000, size 0x1000): pin 33 reset, pin 138 enable_cs
+ *   - AOP GPIO    ("gpio,t8015",    reg 0x340f0000, size 0x4000): pin 21 active-low touch INT
+ *   - PMGR        ("pmgr1,t8015",   reg 0x32000000, size 0x100000): spi1 clock-gates, KLCT 0x8
+ *   - Multi-touch ("hid-transport,k1", hbpp-version 0x105, image-tag "wftm", "C1R1FC0,")
+ *
+ * Boot arguments:
+ *   apple_touch=0          disable the driver
+ *   apple_touch=-1         read-only DT/PMGR/GPIO/SPI1 snapshot probe
+ *   apple_touch_steps=N    stop after step N (1=probe, 2=reset+ROM ping, 3=fw load, 4=stream)
+ */
+#include <kern/clock.h>
+#include <kern/thread.h>
+#include <libkern/libkern.h>
+#include <mach/mach_types.h>
+#include <pexpert/arm/protos.h>
+#include <pexpert/device_tree.h>
+#include <pexpert/pexpert.h>
+#include <sys/board/input.h>
+#include <sys/systm.h>
+
+#include "board.h"
+#include "kernel.h"
+#include "log.h"
+#include "apple_touch_fw.h"
+
+HAKIOS_DEFINE_SAY(true)
+
+#define HAKIOS_MMIO_SYNC
+#include "mmio.h"
+#include "time.h"
+
+extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
+
+/* Apple T8015 / Samsung SPI registers (AppleSamsungSPIController spi-version == 1) */
+#define SPI_CTRL                0x000u
+#define SPI_CTRL_RUN            (1u << 0)
+#define SPI_CTRL_TX_RESET       (1u << 2)
+#define SPI_CTRL_RX_RESET       (1u << 3)
+#define SPI_CTRL_EN             (SPI_CTRL_RUN | SPI_CTRL_TX_RESET | SPI_CTRL_RX_RESET) /* 0xd */
+#define SPI_CFG                 0x004u
+#define SPI_CFG_CPHA            (1u << 1)
+#define SPI_CFG_CPOL            (1u << 2)
+#define SPI_CFG_MASTER          (0x18u)         /* BIT(3)|BIT(4) when CPOL==0 */
+#define SPI_CFG_PIO_EN          (1u << 5)       /* 0x20 */
+#define SPI_CFG_V1_LSB_FIRST    (1u << 13)      /* 0x2000 (spi-ver 1 LSB-first - keep 0 for MSB-first!) */
+#define SPI_CFG_V1_CLK_EN       (1u << 14)      /* 0x4000 (spi-ver 1 base CFG) */
+/* Mode 0 + MSB-first aligns HBPP ReqBoot (1f 01 48 79) cleanly at bit 0 */
+#define SPI_CFG_V1_IDLE         (SPI_CFG_V1_CLK_EN | SPI_CFG_MASTER)
+#define SPI_CFG_V1_PIO          (SPI_CFG_V1_IDLE | SPI_CFG_PIO_EN)
+#define SPI_STATUS              0x008u
+#define SPI_STATUS_TX_LVL(v)    (((v) >> 6) & 0x1fu)
+#define SPI_STATUS_RX_LVL(v)    (((v) >> 11) & 0x1fu)
+#define SPI_PIN                 0x00cu
+#define SPI_PIN_CS              (1u << 1)
+#define SPI_TXDATA              0x010u
+#define SPI_RXDATA              0x020u
+#define SPI_CLKDIV              0x030u
+#define SPI_RXCNT               0x034u
+#define SPI_CLKIDLE             0x038u
+#define SPI_TXCNT               0x04cu
+#define SPI_FIFO_DEPTH          16u
+
+#define GPIO_PIN_RESET_DEFAULT  33u
+#define GPIO_PIN_CS_DEFAULT     138u
+#define AOP_PIN_INT_DEFAULT     21u
+
+struct apple_touch_state {
+	vm_offset_t    gpio;
+	vm_offset_t    aop_gpio;
+	vm_offset_t    spi1;
+	vm_offset_t    pmgr;
+	uint64_t       pmgr_size;
+	DTEntry        mt_ent;
+	DTEntry        spi_ent;
+	const uint8_t *fw;
+	uint64_t       fw_size;
+	char           personality[24];
+	uint32_t       pin_reset;
+	uint32_t       pin_cs;
+	uint32_t       pin_int;
+	uint32_t       hbpp_ver;
+	uint32_t       clkdiv;
+	uint32_t       sensor_w;
+	uint32_t       sensor_h;
+	int            flip_y;
+	int            mode;
+	int            steps;
+};
+
+static struct apple_touch_state g_at;
+
+static void
+log_hex(const char *tag, const uint8_t *buf, uint32_t len, uint32_t limit)
+{
+	char line[320];
+	uint32_t n = len < limit ? len : limit;
+	size_t pos = 0;
+
+	for (uint32_t i = 0; i < n && pos + 4 < sizeof(line); i++) {
+		int w = snprintf(line + pos, sizeof(line) - pos, "%s%02x", i ? " " : "", buf[i]);
+		if (w > 0) {
+			pos += (size_t)w;
+		}
+	}
+	say("apple_touch: %s (%uB%s): %s\n", tag, len, len > n ? ", trunc" : "", line);
+}
+
+static vm_offset_t
+dt_map_reg(DTEntry ent, uint64_t *off_out, uint64_t *sz_out)
+{
+	void const *prop = NULL;
+	unsigned int psz = 0;
+	const uint64_t *r;
+
+	if (ent == NULL || SecureDTGetProperty(ent, "reg", &prop, &psz) != kSuccess ||
+	    prop == NULL || psz < 16) {
+		return 0;
+	}
+	r = (const uint64_t *)prop;
+	if (off_out != NULL) {
+		*off_out = r[0];
+	}
+	if (sz_out != NULL) {
+		*sz_out = r[1];
+	}
+	return ml_io_map((vm_offset_t)(pe_arm_get_soc_base_phys() + r[0]), (vm_size_t)r[1]);
+}
+
+static uint32_t
+gpio_read(vm_offset_t base, uint32_t pin)
+{
+	return rd(base + pin * 4u);
+}
+
+static void
+gpio_set_data(vm_offset_t base, uint32_t pin, bool high)
+{
+	uint32_t v = rd(base + pin * 4u);
+	v = (v & ~1u) | (high ? 1u : 0u);
+	wr(base + pin * 4u, v);
+}
+
+static void
+spi1_set_cs(bool active)
+{
+	gpio_set_data(g_at.gpio, g_at.pin_cs, !active);
+	wr(g_at.spi1 + SPI_PIN, active ? 0u : SPI_PIN_CS);
+}
+
+static void
+spi1_init(uint32_t clkdiv)
+{
+	g_at.clkdiv = clkdiv;
+	wr(g_at.spi1 + SPI_CTRL, 0u);
+	wr(g_at.spi1 + SPI_PIN, SPI_PIN_CS);
+	wr(g_at.spi1 + SPI_CLKDIV, clkdiv);
+	wr(g_at.spi1 + SPI_CLKIDLE, 0u);
+	wr(g_at.spi1 + SPI_STATUS, 0xffffffffu);
+	wr(g_at.spi1 + SPI_CFG, SPI_CFG_V1_IDLE);
+	wr(g_at.spi1 + SPI_CTRL, SPI_CTRL_EN);
+}
+
+static int
+spi1_xfer(const uint8_t *tx, uint8_t *rx, uint32_t len, bool keep_cs)
+{
+	uint32_t tx_rem = len, rx_rem = len;
+	uint32_t tx_i = 0, rx_i = 0;
+	uint64_t deadline;
+
+	if (len == 0) {
+		return 0;
+	}
+	spi1_set_cs(true);
+	spin_us(50);
+
+	wr(g_at.spi1 + SPI_CTRL, 0x0cu); /* TX_RESET | RX_RESET */
+	wr(g_at.spi1 + SPI_CTRL, 0u);
+	wr(g_at.spi1 + SPI_RXCNT, len);
+	wr(g_at.spi1 + SPI_TXCNT, len);
+	wr(g_at.spi1 + SPI_CLKDIV, g_at.clkdiv);
+	wr(g_at.spi1 + SPI_CLKIDLE, 0u);
+	wr(g_at.spi1 + SPI_STATUS, 0xffffffffu);
+	wr(g_at.spi1 + SPI_CFG, SPI_CFG_V1_IDLE);
+	wr(g_at.spi1 + SPI_CTRL, SPI_CTRL_EN);
+	wr(g_at.spi1 + SPI_CFG, SPI_CFG_V1_PIO);
+
+	/* Fill initial TX FIFO (up to 16 bytes) */
+	while (tx_rem > 0 && tx_i < SPI_FIFO_DEPTH) {
+		wr(g_at.spi1 + SPI_TXDATA, tx != NULL ? tx[tx_i] : 0u);
+		tx_i++;
+		tx_rem--;
+	}
+
+	nanoseconds_to_absolutetime(200ULL * NSEC_PER_MSEC, &deadline);
+	deadline += mach_absolute_time();
+
+	while (tx_rem > 0 || rx_rem > 0) {
+		uint32_t st = rd(g_at.spi1 + SPI_STATUS);
+		uint32_t rxc = SPI_STATUS_RX_LVL(st);
+		uint32_t txl = SPI_STATUS_TX_LVL(st);
+
+		if (st & 0xfu) {
+			wr(g_at.spi1 + SPI_STATUS, st & 0xfu);
+		}
+		while (rx_rem > 0 && rxc > 0) {
+			uint32_t d = rd(g_at.spi1 + SPI_RXDATA);
+			if (rx != NULL) {
+				rx[rx_i] = (uint8_t)(d & 0xffu);
+			}
+			rx_i++;
+			rx_rem--;
+			rxc--;
+		}
+		while (tx_rem > 0 && txl < SPI_FIFO_DEPTH) {
+			wr(g_at.spi1 + SPI_TXDATA, tx != NULL ? tx[tx_i] : 0u);
+			tx_i++;
+			tx_rem--;
+			txl++;
+		}
+		if (mach_absolute_time() > deadline) {
+			wr(g_at.spi1 + SPI_CTRL, 0u);
+			if (!keep_cs) {
+				spi1_set_cs(false);
+			}
+			say("apple_touch: SPI xfer timeout (len=%u tx_rem=%u rx_rem=%u stat=0x%x txcnt=%u rxcnt=%u)\n",
+			    len, tx_rem, rx_rem, st, rd(g_at.spi1 + SPI_TXCNT), rd(g_at.spi1 + SPI_RXCNT));
+			return -1;
+		}
+	}
+
+	wr(g_at.spi1 + SPI_CTRL, 0u);
+	wr(g_at.spi1 + SPI_STATUS, 0xffffffffu);
+	if (!keep_cs) {
+		spin_us(10);
+		spi1_set_cs(false);
+	}
+	return 0;
+}
+
+static void
+hbpp_word_to_buf(uint32_t w, uint8_t *b)
+{
+	b[0] = (uint8_t)((w >> 8) & 0xffu);
+	b[1] = (uint8_t)(w & 0xffu);
+	b[2] = (uint8_t)((w >> 24) & 0xffu);
+	b[3] = (uint8_t)((w >> 16) & 0xffu);
+}
+
+static uint16_t
+hbpp_sum16(const uint8_t *b, uint32_t n)
+{
+	uint32_t s = 0;
+	for (uint32_t i = 0; i < n; i++) {
+		s += b[i];
+	}
+	return (uint16_t)(s & 0xffffu);
+}
+
+static uint32_t
+hbpp_buf_to_word(const uint8_t *b)
+{
+	return ((uint32_t)b[2] << 24) | ((uint32_t)b[3] << 16) |
+	       ((uint32_t)b[0] << 8) | (uint32_t)b[1];
+}
+
+static uint8_t s_hbpp_tx[4128];
+
+static int
+hbpp_spi_xfer(const uint8_t *tx, uint8_t *rx, uint32_t len)
+{
+	return spi1_xfer(tx, rx, len, false);
+}
+
+static int
+hbpp_mem_read(uint32_t addr, uint32_t *val_out)
+{
+	uint8_t tx[16], rx1[8], rx2[16];
+	uint16_t csum;
+
+	tx[0] = 0x1c;
+	tx[1] = 0x73;
+	hbpp_word_to_buf(addr, &tx[2]);
+	csum = hbpp_sum16(&tx[2], 4);
+	tx[6] = (uint8_t)(csum >> 8);
+	tx[7] = (uint8_t)(csum & 0xffu);
+	memset(rx1, 0, sizeof(rx1));
+	if (hbpp_spi_xfer(tx, rx1, 8) != 0) {
+		return -1;
+	}
+	spin_us(200);
+	for (size_t i = 0; i < sizeof(tx); i += 2) {
+		tx[i] = 0x18;
+		tx[i + 1] = 0xe1;
+	}
+	memset(rx2, 0, sizeof(rx2));
+	if (hbpp_spi_xfer(tx, rx2, sizeof(rx2)) != 0) {
+		return -1;
+	}
+	static int s_rd_logs = 0;
+	if (s_rd_logs < 6) {
+		s_rd_logs++;
+		say("apple_touch: hbpp_rd(0x%08x) rx1=%02x%02x%02x%02x%02x%02x%02x%02x rx2=%02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x\n",
+		    addr, rx1[0], rx1[1], rx1[2], rx1[3], rx1[4], rx1[5], rx1[6], rx1[7],
+		    rx2[0], rx2[1], rx2[2], rx2[3], rx2[4], rx2[5], rx2[6], rx2[7],
+		    rx2[8], rx2[9], rx2[10], rx2[11], rx2[12], rx2[13], rx2[14], rx2[15]);
+	}
+	for (size_t off = 0; off + 8u <= sizeof(rx2); off += 2) {
+		if (rx2[off] == 0x4c && rx2[off + 1] == 0x39) {
+			uint16_t got = (uint16_t)(((uint16_t)rx2[off + 6] << 8) | rx2[off + 7]);
+			uint16_t exp = hbpp_sum16(&rx2[off + 2], 4);
+			if (got == exp) {
+				if (val_out != NULL) {
+					*val_out = hbpp_buf_to_word(&rx2[off + 2]);
+				}
+				return 0;
+			}
+		}
+	}
+	say("apple_touch: hbpp_mem_read(0x%08x) miss rx1=%02x%02x%02x%02x rx2=%02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x\n",
+	    addr, rx1[0], rx1[1], rx1[2], rx1[3],
+	    rx2[0], rx2[1], rx2[2], rx2[3], rx2[4], rx2[5], rx2[6], rx2[7],
+	    rx2[8], rx2[9], rx2[10], rx2[11]);
+	return -1;
+}
+
+static int
+hbpp_mem_rmw(uint32_t addr, uint32_t mask, uint32_t val)
+{
+	uint8_t tx[16], nop[4] = { 0x18, 0xe1, 0x18, 0xe1 }, rx[4];
+	uint16_t csum;
+
+	tx[0] = 0x1e;
+	tx[1] = 0x33;
+	hbpp_word_to_buf(addr, &tx[2]);
+	hbpp_word_to_buf(mask, &tx[6]);
+	hbpp_word_to_buf(val, &tx[10]);
+	csum = hbpp_sum16(&tx[2], 12);
+	tx[14] = (uint8_t)(csum >> 8);
+	tx[15] = (uint8_t)(csum & 0xffu);
+	if (hbpp_spi_xfer(tx, NULL, 16) != 0) {
+		return -1;
+	}
+	spin_us(150);
+	memset(rx, 0, sizeof(rx));
+	return hbpp_spi_xfer(nop, rx, 4);
+}
+
+static int
+hbpp_write_data(uint32_t addr, const uint8_t *data, uint32_t len)
+{
+	uint32_t off = 0;
+	int32_t size_off = (g_at.hbpp_ver >= 0x104u) ? -1 : 0;
+	uint8_t nop[8] = { 0x18, 0xe1, 0x18, 0xe1, 0x18, 0xe1, 0x18, 0xe1 }, ack[8];
+	bool logged = false;
+
+	while (off < len) {
+		uint32_t chunk = len - off;
+		if (chunk > 4096u) {
+			chunk = 4096u;
+		}
+		uint32_t nwords = (chunk + 3u) / 4u;
+		uint16_t sz_field = (uint16_t)((int32_t)nwords + size_off);
+		uint32_t sum32 = 0;
+
+		s_hbpp_tx[0] = 0x30;
+		s_hbpp_tx[1] = 0x01;
+		s_hbpp_tx[2] = (uint8_t)(sz_field >> 8);
+		s_hbpp_tx[3] = (uint8_t)(sz_field & 0xffu);
+		hbpp_word_to_buf(addr + off, &s_hbpp_tx[4]);
+		uint16_t hsum = hbpp_sum16(&s_hbpp_tx[2], 6);
+		s_hbpp_tx[8] = (uint8_t)(hsum >> 8);
+		s_hbpp_tx[9] = (uint8_t)(hsum & 0xffu);
+
+		for (uint32_t w = 0; w < nwords; w++) {
+			uint32_t word = 0;
+			for (uint32_t b = 0; b < 4u; b++) {
+				uint32_t idx = off + w * 4u + b;
+				if (idx < len) {
+					word |= ((uint32_t)data[idx]) << (b * 8u);
+				}
+			}
+			uint8_t *dst = &s_hbpp_tx[10u + w * 4u];
+			hbpp_word_to_buf(word, dst);
+			sum32 += dst[0] + dst[1] + dst[2] + dst[3];
+		}
+		hbpp_word_to_buf(sum32, &s_hbpp_tx[10u + nwords * 4u]);
+		if (hbpp_spi_xfer(s_hbpp_tx, NULL, 14u + nwords * 4u) != 0) {
+			return -1;
+		}
+		spin_us(200);
+		memset(ack, 0, sizeof(ack));
+		if (hbpp_spi_xfer(nop, ack, sizeof(ack)) != 0) {
+			return -1;
+		}
+		if (!logged && (addr == 0x0016f800u || addr == 0x00160000u || addr == 0x00140000u || addr == 0x00100000u)) {
+			say("apple_touch: hbpp_wr @0x%08x (%uB) ack=%02x %02x %02x %02x %02x %02x %02x %02x\n",
+			    addr, len, ack[0], ack[1], ack[2], ack[3], ack[4], ack[5], ack[6], ack[7]);
+			logged = true;
+		}
+		off += chunk;
+	}
+	return 0;
+}
+
+static void
+probe_dt_details(void)
+{
+	void const *prop = NULL;
+	unsigned int psz = 0;
+	static const char * const mt_props[] = {
+		"compatible", "hbpp-version", "image-tag", "hid-merge-personality",
+		"power-sequence", "sleep-sequence", "reset-delays", "reg",
+		"function-power_ana", "function-power_pulldown", "function-clock_enable",
+		"function-enable_cs", "function-reset", "function-set_int_config", "interrupts"
+	};
+
+	for (size_t i = 0; i < sizeof(mt_props) / sizeof(mt_props[0]); i++) {
+		if (SecureDTGetProperty(g_at.mt_ent, mt_props[i], &prop, &psz) == kSuccess && prop != NULL) {
+			log_hex(mt_props[i], (const uint8_t *)prop, psz, 48);
+		}
+	}
+	if (SecureDTGetProperty(g_at.mt_ent, "hid-merge-personality", &prop, &psz) == kSuccess && prop && psz > 0) {
+		size_t n = psz < sizeof(g_at.personality) - 1 ? psz : sizeof(g_at.personality) - 1;
+		memcpy(g_at.personality, prop, n);
+		g_at.personality[n] = '\0';
+	}
+	if (SecureDTGetProperty(g_at.mt_ent, "hbpp-version", &prop, &psz) == kSuccess && prop && psz >= 4) {
+		g_at.hbpp_ver = *(const uint32_t *)prop;
+	}
+	if (SecureDTGetProperty(g_at.mt_ent, "function-reset", &prop, &psz) == kSuccess && prop && psz >= 12) {
+		g_at.pin_reset = ((const uint32_t *)prop)[2];
+	}
+	if (SecureDTGetProperty(g_at.mt_ent, "function-enable_cs", &prop, &psz) == kSuccess && prop && psz >= 12) {
+		g_at.pin_cs = ((const uint32_t *)prop)[2];
+	}
+	if (SecureDTGetProperty(g_at.mt_ent, "interrupts", &prop, &psz) == kSuccess && prop && psz >= 4) {
+		g_at.pin_int = ((const uint32_t *)prop)[0];
+	}
+	if (SecureDTGetProperty(g_at.spi_ent, "clock-gates", &prop, &psz) == kSuccess && prop && psz > 0) {
+		log_hex("spi1.clock-gates", (const uint8_t *)prop, psz, 32);
+	}
+	if (SecureDTGetProperty(g_at.spi_ent, "function-spi_cs0", &prop, &psz) == kSuccess && prop && psz > 0) {
+		log_hex("spi1.function-spi_cs0", (const uint8_t *)prop, psz, 32);
+	}
+}
+
+struct apple_pmgr_dev {
+	uint8_t  flags;
+	uint16_t unk1;
+	uint8_t  id1;
+	uint16_t parent[2];
+	uint8_t  unk3[2];
+	uint8_t  addr_offset;
+	uint8_t  psreg_idx;
+	uint8_t  unk4[4];
+	uint32_t group_and_offset;
+	uint8_t  unk5[6];
+	uint16_t id2;
+	uint8_t  unk6[4];
+	char     name[16];
+} __attribute__((packed));
+
+static void
+pmgr_check_and_enable(const struct apple_pmgr_dev *devs, size_t ndevs,
+    const uint32_t *ps_regs, unsigned int nps, uint32_t target_id, bool do_enable)
+{
+	bool u8id = (ndevs >= 2 && devs[0].id1 != devs[1].id1);
+	for (size_t i = 0; i < ndevs; i++) {
+		uint16_t id = u8id ? devs[i].id1 : devs[i].id2;
+		if (id != (uint16_t)(target_id & 0xffffu)) {
+			continue;
+		}
+		if (devs[i].flags & 0x10u) {
+			say("apple_touch: pmgr id=%u (%.16s) is virtual\n", id, devs[i].name);
+			return;
+		}
+		uint8_t p_idx = devs[i].psreg_idx;
+		if (p_idx >= nps || ps_regs[3u * p_idx] != 0u) {
+			say("apple_touch: pmgr id=%u (%.16s) psreg=%u unsupported\n", id, devs[i].name, p_idx);
+			return;
+		}
+		uint64_t off = (uint64_t)ps_regs[3u * p_idx + 1u] + ((uint64_t)devs[i].addr_offset << 3);
+		if (off + 4u > g_at.pmgr_size || g_at.pmgr == 0) {
+			return;
+		}
+		uint32_t cur = rd(g_at.pmgr + (vm_offset_t)off);
+		say("apple_touch: pmgr id=%u (%.16s) @0x%llx val=0x%08x\n",
+		    id, devs[i].name, (unsigned long long)off, cur);
+		if (do_enable && ((cur >> 4) & 0xfu) != 0xfu) {
+			uint32_t nv = (cur & ~0x1000030fu) | 0xfu;
+			wr(g_at.pmgr + (vm_offset_t)off, nv);
+			for (int t = 0; t < 1000; t++) {
+				uint32_t v = rd(g_at.pmgr + (vm_offset_t)off);
+				if (((v >> 4) & 0xfu) == 0xfu) {
+					say("apple_touch: pmgr %.16s enabled -> 0x%08x\n", devs[i].name, v);
+					break;
+				}
+				spin_us(10);
+			}
+		}
+		return;
+	}
+}
+
+static bool
+str_contains(const char *s, const char *sub)
+{
+	size_t n = strlen(sub);
+	for (; *s != '\0'; s++) {
+		if (strncmp(s, sub, n) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static void
+probe_pmgr(void)
+{
+	DTEntry pmgr_ent = NULL;
+	void const *ps_prop = NULL, *dev_prop = NULL, *cg_prop = NULL;
+	unsigned int ps_sz = 0, dev_sz = 0, cg_sz = 0;
+
+	if (SecureDTLookupEntry(NULL, "/arm-io/pmgr", &pmgr_ent) != kSuccess || pmgr_ent == NULL) {
+		return;
+	}
+	g_at.pmgr = dt_map_reg(pmgr_ent, NULL, &g_at.pmgr_size);
+	if (SecureDTGetProperty(pmgr_ent, "ps-regs", &ps_prop, &ps_sz) == kSuccess && ps_prop) {
+		log_hex("pmgr.ps-regs", (const uint8_t *)ps_prop, ps_sz, 48);
+	}
+	if (SecureDTGetProperty(pmgr_ent, "devices", &dev_prop, &dev_sz) == kSuccess && dev_prop) {
+		say("apple_touch: pmgr devices=%uB reg_va=0x%lx (sz=0x%llx)\n",
+		    dev_sz, (unsigned long)g_at.pmgr, (unsigned long long)g_at.pmgr_size);
+	}
+	if (ps_prop == NULL || dev_prop == NULL || ps_sz < 12 || dev_sz < sizeof(struct apple_pmgr_dev)) {
+		return;
+	}
+	const struct apple_pmgr_dev *devs = (const struct apple_pmgr_dev *)dev_prop;
+	size_t ndevs = dev_sz / sizeof(*devs);
+	const uint32_t *ps_regs = (const uint32_t *)ps_prop;
+	unsigned int nps = ps_sz / 12u;
+	bool do_enable = (g_at.mode > 0 && g_at.steps > 1);
+
+	if (SecureDTGetProperty(g_at.spi_ent, "clock-gates", &cg_prop, &cg_sz) == kSuccess && cg_prop != NULL) {
+		const uint32_t *cgs = (const uint32_t *)cg_prop;
+		for (unsigned int i = 0; i < cg_sz / 4u; i++) {
+			pmgr_check_and_enable(devs, ndevs, ps_regs, nps, cgs[i], do_enable);
+		}
+	}
+	{
+		DTEntry i2c3_ent = NULL;
+		void const *icg = NULL;
+		unsigned int icg_sz = 0;
+		if (SecureDTLookupEntry(NULL, "/arm-io/i2c3", &i2c3_ent) == kSuccess && i2c3_ent != NULL &&
+		    SecureDTGetProperty(i2c3_ent, "clock-gates", &icg, &icg_sz) == kSuccess && icg != NULL) {
+			const uint32_t *cgs = (const uint32_t *)icg;
+			for (unsigned int i = 0; i < icg_sz / 4u; i++) {
+				pmgr_check_and_enable(devs, ndevs, ps_regs, nps, cgs[i], do_enable);
+			}
+		}
+	}
+	for (size_t i = 0; i < ndevs; i++) {
+		if (strncmp(devs[i].name, "SPI", 3) == 0 || strncmp(devs[i].name, "TOUCH", 5) == 0 ||
+		    strncmp(devs[i].name, "MT", 2) == 0) {
+			bool u8id = (ndevs >= 2 && devs[0].id1 != devs[1].id1);
+			uint16_t id = u8id ? devs[i].id1 : devs[i].id2;
+			pmgr_check_and_enable(devs, ndevs, ps_regs, nps, id, false);
+		}
+	}
+	{
+		void const *cval = NULL;
+		unsigned int csz = 0;
+		if (SecureDTGetProperty(pmgr_ent, "clocks", &cval, &csz) == kSuccess && cval) {
+			const uint8_t *p = (const uint8_t *)cval;
+			for (unsigned int off = 0; off + 24u <= csz; off += 24u) {
+				uint16_t cid = (uint16_t)(p[off] | ((uint16_t)p[off + 1] << 8));
+				say("apple_touch: pmgr.clk id=0x%x f=0x%02x r=0x%02x name='%.16s'\n",
+				    cid, p[off + 2], p[off + 3], (const char *)(p + off + 8));
+			}
+		}
+		if (SecureDTGetProperty(g_at.mt_ent, "power-sequence", &cval, &csz) == kSuccess && cval) {
+			log_hex("power-sequence.full", (const uint8_t *)cval, csz, 80);
+		}
+	}
+	{
+		OpaqueDTPropertyIterator pit;
+		char const *pname = NULL;
+		void const *pval = NULL;
+		unsigned int psz = 0;
+		if (SecureDTInitPropertyIterator(pmgr_ent, &pit) == kSuccess) {
+			while (SecureDTIterateProperties(&pit, &pname) == kSuccess && pname != NULL) {
+				if (str_contains(pname, "touch") || str_contains(pname, "TOUCH") ||
+				    str_contains(pname, "reg") || str_contains(pname, "clock") ||
+				    str_contains(pname, "group")) {
+					if (SecureDTGetProperty(pmgr_ent, pname, &pval, &psz) == kSuccess && pval) {
+						log_hex(pname, (const uint8_t *)pval, psz, 64);
+					}
+				}
+			}
+		}
+	}
+	{
+		DTEntry smc_i2c = NULL, dpmu = NULL;
+		void const *pval = NULL;
+		unsigned int psz = 0;
+		if (SecureDTLookupEntry(NULL, "/arm-io/smc/iop-smc-nub/smc-i2c1", &smc_i2c) == kSuccess && smc_i2c) {
+			if (SecureDTGetProperty(smc_i2c, "reg", &pval, &psz) == kSuccess && pval) {
+				log_hex("smc-i2c1.reg", (const uint8_t *)pval, psz, 32);
+			}
+		}
+		if (SecureDTLookupEntry(NULL, "/arm-io/smc/iop-smc-nub/smc-i2c1/display-pmu", &dpmu) == kSuccess && dpmu) {
+			if (SecureDTGetProperty(dpmu, "compatible", &pval, &psz) == kSuccess && pval) {
+				log_hex("display-pmu.compat", (const uint8_t *)pval, psz, 32);
+			}
+		}
+	}
+}
+
+static void
+probe_firmware_blob(void)
+{
+	uint64_t fw_size = 0;
+	const uint8_t *fw = hakios_image_file("hakios/fw", "d221_touch.bin", &fw_size, NULL);
+
+	if (fw == NULL) {
+		say("apple_touch: fw /hakios/fw/d221_touch.bin not found in RAM disk (expected in step 1-2)\n");
+		return;
+	}
+	if (fw_size < sizeof(struct apple_touch_fw_hdr)) {
+		say("apple_touch: fw too small (%lluB)\n", (unsigned long long)fw_size);
+		return;
+	}
+	const struct apple_touch_fw_hdr *hdr = (const struct apple_touch_fw_hdr *)fw;
+	say("apple_touch: fw loaded (%lluB): magic=0x%x ver=%u profiles=%u blob_off=%u\n",
+	    (unsigned long long)fw_size, hdr->magic, hdr->version, hdr->nprofiles, hdr->blob_off);
+	if (hdr->magic == APPLE_TOUCH_FW_MAGIC && hdr->version == APPLE_TOUCH_FW_VERSION &&
+	    hdr->blob_off < fw_size) {
+		g_at.fw = fw;
+		g_at.fw_size = fw_size;
+	}
+}
+
+static void
+dump_hw_snapshot(const char *when)
+{
+	say("apple_touch: [%s] gpio[%u]=0x%08x gpio[%u]=0x%08x aop[%u]=0x%08x\n",
+	    when,
+	    g_at.pin_reset, gpio_read(g_at.gpio, g_at.pin_reset),
+	    g_at.pin_cs, gpio_read(g_at.gpio, g_at.pin_cs),
+	    g_at.pin_int, gpio_read(g_at.aop_gpio, g_at.pin_int));
+	say("apple_touch: [%s] spi1: CTRL=0x%x CFG=0x%x STAT=0x%x PIN=0x%x CLKDIV=0x%x TXCNT=%u RXCNT=%u\n",
+	    when,
+	    rd(g_at.spi1 + SPI_CTRL), rd(g_at.spi1 + SPI_CFG), rd(g_at.spi1 + SPI_STATUS),
+	    rd(g_at.spi1 + SPI_PIN), rd(g_at.spi1 + SPI_CLKDIV),
+	    rd(g_at.spi1 + SPI_TXCNT), rd(g_at.spi1 + SPI_RXCNT));
+}
+
+#define PMGR_TOUCH_CTL_OFF      0x78000u
+
+static void
+pmgr_enable_touch_clock(uint32_t divider, uint32_t delay_us)
+{
+	if (g_at.pmgr == 0 || g_at.pmgr_size <= PMGR_TOUCH_CTL_OFF + 4u) {
+		return;
+	}
+	uint32_t orig = rd(g_at.pmgr + PMGR_TOUCH_CTL_OFF);
+	say("apple_touch: PMGR_TOUCH_CTL(0x78000) before = 0x%08x\n", orig);
+	wr(g_at.pmgr + PMGR_TOUCH_CTL_OFF, orig & 0x7fffffffu);
+	spin_us(delay_us);
+	uint32_t next = (orig & 0x7ffffc00u) | (divider & 0x3ffu) | 0x80000u;
+	wr(g_at.pmgr + PMGR_TOUCH_CTL_OFF, next);
+	uint32_t cur = next;
+	for (int i = 0; i < 1000; i++) {
+		cur = rd(g_at.pmgr + PMGR_TOUCH_CTL_OFF);
+		if ((cur & 0x40000u) == 0u) {
+			break;
+		}
+		spin_us(1);
+	}
+	say("apple_touch: PMGR_TOUCH_CTL(0x78000) after  = 0x%08x (div=%u)\n", cur, divider);
+}
+
+#define I2C_MTXFIFO             0x00u
+#define I2C_MRXFIFO             0x04u
+#define I2C_SMSTA               0x14u
+#define I2C_CTL                 0x1cu
+#define I2C_MTX_START           0x100u
+#define I2C_MTX_STOP            0x200u
+#define I2C_MTX_READ            0x400u
+#define I2C_MRX_EMPTY           0x100u
+#define I2C_SMSTA_MTN           (1u << 24)
+#define I2C_SMSTA_XEN           (1u << 28)
+#define DPMU_I2C_ADDR           0x2au
+
+static int
+i2c3_wait_xen(vm_offset_t base)
+{
+	for (int i = 0; i < 5000; i++) {
+		uint32_t st = rd(base + I2C_SMSTA);
+		if (st & I2C_SMSTA_MTN) {
+			wr(base + I2C_SMSTA, st);
+			return -1;
+		}
+		if (st & I2C_SMSTA_XEN) {
+			wr(base + I2C_SMSTA, st);
+			return 0;
+		}
+		spin_us(10);
+	}
+	return -2;
+}
+
+static int
+i2c3_read_reg(vm_offset_t base, uint8_t addr, uint8_t reg, uint8_t *val_out)
+{
+	wr(base + I2C_SMSTA, 0xffffffffu);
+	wr(base + I2C_MTXFIFO, I2C_MTX_START | ((uint32_t)addr << 1));
+	wr(base + I2C_MTXFIFO, reg);
+	wr(base + I2C_MTXFIFO, I2C_MTX_START | ((uint32_t)addr << 1) | 1u);
+	wr(base + I2C_MTXFIFO, I2C_MTX_READ | I2C_MTX_STOP | 1u);
+	for (int i = 0; i < 5000; i++) {
+		uint32_t v = rd(base + I2C_MRXFIFO);
+		if ((v & I2C_MRX_EMPTY) == 0u) {
+			*val_out = (uint8_t)(v & 0xffu);
+			(void)i2c3_wait_xen(base);
+			return 0;
+		}
+		if (rd(base + I2C_SMSTA) & I2C_SMSTA_MTN) {
+			wr(base + I2C_SMSTA, 0xffffffffu);
+			return -1;
+		}
+		spin_us(10);
+	}
+	return -2;
+}
+
+static int
+i2c3_write_reg(vm_offset_t base, uint8_t addr, uint8_t reg, uint8_t val)
+{
+	wr(base + I2C_SMSTA, 0xffffffffu);
+	wr(base + I2C_MTXFIFO, I2C_MTX_START | ((uint32_t)addr << 1));
+	wr(base + I2C_MTXFIFO, reg);
+	wr(base + I2C_MTXFIFO, I2C_MTX_STOP | val);
+	return i2c3_wait_xen(base);
+}
+
+static void
+dpmu_enable_touch_power(void)
+{
+	DTEntry i2c3_ent = NULL;
+	if (SecureDTLookupEntry(NULL, "/arm-io/i2c3", &i2c3_ent) != kSuccess || i2c3_ent == NULL) {
+		say("apple_touch: /arm-io/i2c3 not found\n");
+		return;
+	}
+	vm_offset_t i2c3 = dt_map_reg(i2c3_ent, NULL, NULL);
+	if (i2c3 == 0) {
+		say("apple_touch: failed to map /arm-io/i2c3\n");
+		return;
+	}
+	uint32_t ctl = rd(i2c3 + I2C_CTL);
+	uint32_t st = rd(i2c3 + I2C_SMSTA);
+	say("apple_touch: i2c3 CTL=0x%08x SMSTA=0x%08x\n", ctl, st);
+	if ((ctl & 0xffu) == 0u) {
+		wr(i2c3 + I2C_CTL, 0x0600u | 0x20u);
+		spin_us(50);
+		wr(i2c3 + I2C_CTL, 0x20u);
+	} else {
+		wr(i2c3 + I2C_CTL, ctl | 0x0600u);
+		spin_us(50);
+		wr(i2c3 + I2C_CTL, ctl & ~0x0600u);
+	}
+	uint8_t v0 = 0, v1 = 0, v22 = 0;
+	int rc = i2c3_read_reg(i2c3, DPMU_I2C_ADDR, 0x05u, &v0);
+	if (rc != 0) {
+		say("apple_touch: display-pmu(0x2a) read reg05 failed rc=%d SMSTA=0x%08x\n",
+		    rc, rd(i2c3 + I2C_SMSTA));
+		return;
+	}
+	(void)i2c3_read_reg(i2c3, DPMU_I2C_ADDR, 0x22u, &v22);
+	say("apple_touch: display-pmu(0x2a) before: reg05=0x%02x reg22=0x%02x\n", v0, v22);
+	/* AppleAcornDisplayPMU::start writes DT seq_trg=0x04 to reg 0x22 and enable=0x09 to reg 0x05 */
+	if (v22 != 0x04u) {
+		(void)i2c3_write_reg(i2c3, DPMU_I2C_ADDR, 0x22u, 0x04u);
+	}
+	uint8_t next = (uint8_t)(((v0 | 0x09u) & ~0x40u) | 0x06u);
+	rc = i2c3_write_reg(i2c3, DPMU_I2C_ADDR, 0x05u, next);
+	sleep_ms(10);
+	int rc2 = i2c3_read_reg(i2c3, DPMU_I2C_ADDR, 0x05u, &v1);
+	(void)i2c3_read_reg(i2c3, DPMU_I2C_ADDR, 0x22u, &v22);
+	say("apple_touch: display-pmu(0x2a) after:  reg05=0x%02x reg22=0x%02x (wrc=%d rrc=%d)\n",
+	    v1, v22, rc, rc2);
+	uint8_t dregs[40];
+	memset(dregs, 0xff, sizeof(dregs));
+	for (uint8_t r = 0; r < sizeof(dregs); r++) {
+		(void)i2c3_read_reg(i2c3, DPMU_I2C_ADDR, r, &dregs[r]);
+	}
+	log_hex("display-pmu regs 00..27", dregs, sizeof(dregs), sizeof(dregs));
+}
+
+static bool
+run_rom_probe(void)
+{
+	uint8_t tx[16], rx[16];
+	int int_seen_low = -1;
+
+	/* Power sequence: 1) hold reset low, 2) display-pmu power_pulldown=0 & power_ana=1, 3) 24 MHz TCLK (div=1) */
+	spi1_init(24u);
+	gpio_set_data(g_at.gpio, g_at.pin_cs, true);
+	gpio_set_data(g_at.gpio, g_at.pin_reset, false);
+	dpmu_enable_touch_power();
+	pmgr_enable_touch_clock(1u, 8u);
+	sleep_ms(50);
+	dump_hw_snapshot("in-reset");
+
+	/* Release reset and watch aop-gpio touch INT line up to 10 ms */
+	gpio_set_data(g_at.gpio, g_at.pin_reset, true);
+	for (int ms = 0; ms < 10; ms++) {
+		uint32_t v = gpio_read(g_at.aop_gpio, g_at.pin_int);
+		if ((v & 1u) == 0u) {
+			int_seen_low = ms;
+			break;
+		}
+		sleep_ms(1);
+	}
+	dump_hw_snapshot("post-reset");
+	say("apple_touch: after reset release: aop[%u]=0x%08x (int_low_at=%d ms)\n",
+	    g_at.pin_int, gpio_read(g_at.aop_gpio, g_at.pin_int), int_seen_low);
+
+	/* 1) Send HBPP commandIntAck (0x1a 0xa1) + NOP padding (0x18 0xe1) in 16-bit HBPP order */
+	memset(tx, 0, sizeof(tx));
+	memset(rx, 0, sizeof(rx));
+	tx[0] = 0x1a; tx[1] = 0xa1;
+	for (size_t i = 2; i < sizeof(tx); i += 2) {
+		tx[i] = 0x18;
+		tx[i + 1] = 0xe1;
+	}
+	if (hbpp_spi_xfer(tx, rx, sizeof(tx)) == 0) {
+		log_hex("probe16 IntAck rx", rx, sizeof(rx), sizeof(rx));
+		say("apple_touch: after IntAck: aop[%u]=0x%08x\n",
+		    g_at.pin_int, gpio_read(g_at.aop_gpio, g_at.pin_int));
+	}
+	sleep_ms(2);
+
+	/* 2) Send HBPP commandMemRead(0x400b0fd4) in 16-bit HBPP order */
+	uint32_t chip_val = 0;
+	if (hbpp_mem_read(0x400b0fd4u, &chip_val) == 0) {
+		say("apple_touch: HBPP ROM ACK! reg 0x400b0fd4 = 0x%08x\n", chip_val);
+		return true;
+	}
+	/* Log raw 16-bit swapped MemRead cmd+rsp for diagnostics if ACK missed */
+	tx[0] = 0x1c;
+	tx[1] = 0x73;
+	hbpp_word_to_buf(0x400b0fd4u, &tx[2]);
+	uint16_t csum = hbpp_sum16(&tx[2], 4);
+	tx[6] = (uint8_t)(csum >> 8);
+	tx[7] = (uint8_t)(csum & 0xffu);
+	for (size_t i = 8; i < sizeof(tx); i += 2) {
+		tx[i] = 0x18;
+		tx[i + 1] = 0xe1;
+	}
+	memset(rx, 0, sizeof(rx));
+	if (hbpp_spi_xfer(tx, rx, sizeof(tx)) == 0) {
+		log_hex("probe16 MemRead rx", rx, sizeof(rx), sizeof(rx));
+	}
+	/* Also test 10x slower SPI clock (CLKDIV=240) */
+	spi1_init(240u);
+	memset(rx, 0, sizeof(rx));
+	if (hbpp_spi_xfer(tx, rx, sizeof(tx)) == 0) {
+		log_hex("probe16 slow(240) rx", rx, sizeof(rx), sizeof(rx));
+	}
+
+	/* Leave controller safely in reset if ROM did not ACK */
+	gpio_set_data(g_at.gpio, g_at.pin_reset, false);
+	gpio_set_data(g_at.gpio, g_at.pin_cs, true);
+	return false;
+}
+
+static int
+hbpp_load_profile(void)
+{
+	if (g_at.fw == NULL || g_at.fw_size < sizeof(struct apple_touch_fw_hdr)) {
+		say("apple_touch: no firmware loaded\n");
+		return -1;
+	}
+	const struct apple_touch_fw_hdr *hdr = (const struct apple_touch_fw_hdr *)g_at.fw;
+	const struct apple_touch_fw_profile *profs =
+	    (const struct apple_touch_fw_profile *)(g_at.fw + sizeof(*hdr));
+	const struct apple_touch_fw_profile *sel = NULL;
+	const char *want = g_at.personality[0] ? g_at.personality : "C1R1FC0,2";
+
+	for (uint32_t i = 0; i < hdr->nprofiles; i++) {
+		if (strncmp(profs[i].name, want, sizeof(profs[i].name)) == 0) {
+			sel = &profs[i];
+			break;
+		}
+	}
+	if (sel == NULL && hdr->nprofiles > 0) {
+		sel = &profs[0];
+	}
+	if (sel == NULL) {
+		say("apple_touch: no matching profile for '%s'\n", want);
+		return -1;
+	}
+	const struct apple_touch_fw_op *ops =
+	    (const struct apple_touch_fw_op *)(g_at.fw + sizeof(*hdr) +
+	    hdr->nprofiles * sizeof(*profs));
+	const uint8_t *blobs = g_at.fw + hdr->blob_off;
+	uint64_t blobs_sz = g_at.fw_size - hdr->blob_off;
+
+	say("apple_touch: loading profile '%.24s' (%u ops)\n", sel->name, sel->num_ops);
+	for (uint32_t i = 0; i < sel->num_ops; i++) {
+		const struct apple_touch_fw_op *op = &ops[sel->first_op + i];
+		if (op->op == APPLE_TOUCH_OP_BINARY) {
+			if ((uint64_t)op->arg1 + op->arg2 > blobs_sz) {
+				say("apple_touch: op %u BINARY OOB\n", i);
+				return -1;
+			}
+			if (hbpp_write_data(op->addr, blobs + op->arg1, op->arg2) != 0) {
+				say("apple_touch: op %u BINARY write failed @0x%08x (%uB)\n",
+				    i, op->addr, op->arg2);
+				return -1;
+			}
+			if (i == 2 || i == 12 || i == 24) {
+				uint32_t rv = 0;
+				int rc = hbpp_mem_read(op->addr + 4u, &rv);
+				say("apple_touch: op %u verify @0x%08x = 0x%08x (rc=%d)\n",
+				    i, op->addr + 4u, rv, rc);
+			}
+		} else if (op->op == APPLE_TOUCH_OP_RMW) {
+			if (hbpp_mem_rmw(op->addr, op->arg1, op->arg2) != 0) {
+				say("apple_touch: op %u RMW failed @0x%08x\n", i, op->addr);
+				return -1;
+			}
+			sleep_ms(1);
+		} else if (op->op == APPLE_TOUCH_OP_POLL) {
+			uint32_t timeout = op->extra ? op->extra : 1000u;
+			uint32_t v = 0;
+			bool ok = false;
+			for (uint32_t ms = 0; ms < timeout; ms += 5) {
+				if (hbpp_mem_read(op->addr, &v) == 0 && (v & op->arg1) == op->arg2) {
+					ok = true;
+					break;
+				}
+				sleep_ms(5);
+			}
+			say("apple_touch: op %u POLL @0x%08x mask=0x%x want=0x%x got=0x%x (%s)\n",
+			    i, op->addr, op->arg1, op->arg2, v, ok ? "ok" : "TIMEOUT");
+			if (!ok) {
+				return -1;
+			}
+		} else if (op->op == APPLE_TOUCH_OP_PROPERTY) {
+			if (op->arg2 >= blobs_sz) {
+				say("apple_touch: op %u PROP name OOB\n", i);
+				return -1;
+			}
+			const char *pname = (const char *)(blobs + op->arg2);
+			void const *pval = NULL;
+			unsigned int psz = 0;
+			if (SecureDTGetProperty(g_at.mt_ent, pname, &pval, &psz) != kSuccess || pval == NULL) {
+				say("apple_touch: op %u PROP '%s' missing in DT\n", i, pname);
+				continue;
+			}
+			uint32_t wlen = (op->arg1 > 0 && psz > op->arg1) ? op->arg1 : psz;
+			if (hbpp_write_data(op->addr, (const uint8_t *)pval, wlen) != 0) {
+				say("apple_touch: op %u PROP '%s' write failed\n", i, pname);
+				return -1;
+			}
+		}
+	}
+	say("apple_touch: profile '%.24s' loaded OK!\n", sel->name);
+	return 0;
+}
+
+static uint16_t
+hidspi_crc16(const uint8_t *buf, size_t len)
+{
+	uint16_t crc = 0;
+	for (size_t i = 0; i < len; i++) {
+		crc ^= buf[i];
+		for (int b = 0; b < 8; b++) {
+			if (crc & 1u) {
+				crc = (uint16_t)((crc >> 1) ^ 0xa001u);
+			} else {
+				crc >>= 1;
+			}
+		}
+	}
+	return crc;
+}
+
+#define HIDSPI_FRAME_LEN        516u /* 4B sync (0xdeadbeef) + 512B HSTransfer (CRC16 at 514..515) */
+
+static int
+hidspi_xfer(uint8_t *tx, uint8_t *rx)
+{
+	tx[0] = 0xef; tx[1] = 0xbe; tx[2] = 0xad; tx[3] = 0xde;
+	uint16_t crc = hidspi_crc16(tx + 4, 510);
+	tx[514] = (uint8_t)(crc & 0xffu);
+	tx[515] = (uint8_t)(crc >> 8);
+	memset(rx, 0, HIDSPI_FRAME_LEN);
+	return spi1_xfer(tx, rx, HIDSPI_FRAME_LEN, false);
+}
+
+static uint8_t g_hidspi_seq = 0;
+
+static int
+hidspi_wait_rsp(uint8_t *tx, uint8_t *rx, const char *tag, size_t dump_len)
+{
+	for (int i = 0; i < 12; i++) {
+		sleep_ms(5);
+		memset(tx, 0, HIDSPI_FRAME_LEN);
+		tx[4] = 0x80;
+		if (hidspi_xfer(tx, rx) == 0 &&
+		    rx[0] == 0xef && rx[1] == 0xbe && rx[2] == 0xad && rx[3] == 0xde &&
+		    rx[4] != 0x80 && rx[4] != 0x00) {
+			log_hex(tag, rx, HIDSPI_FRAME_LEN, dump_len);
+			return 0;
+		}
+	}
+	say("apple_touch: %s: timeout (no non-IDLE rsp)\n", tag);
+	return -1;
+}
+
+static void
+hidspi_send_set_feature(uint8_t *tx, uint8_t *rx, uint8_t iface, uint8_t report_id,
+    const uint8_t *payload, uint16_t plen)
+{
+	uint16_t total = (uint16_t)(8u + plen + 2u); /* 8B HSParserHID hdr + payload + 2B inner CRC16 */
+	uint8_t seq = ++g_hidspi_seq;
+	memset(tx, 0, HIDSPI_FRAME_LEN);
+	tx[4] = 0x40; /* HSTransfer Control (HSParserHID SetFeature = 0x52 -> TransferType 0x40) */
+	tx[5] = iface;
+	tx[10] = (uint8_t)(total & 0xffu);
+	tx[11] = (uint8_t)(total >> 8);
+	tx[12] = 0x52; /* HSParserHID SetFeature */
+	tx[13] = report_id;
+	tx[14] = 0x00;
+	tx[15] = seq;  /* HSParserHID::setFrameNumber */
+	tx[16] = 0x00; /* status/maxLen = 0 for SetFeature */
+	tx[17] = 0x00;
+	tx[18] = (uint8_t)(plen & 0xffu);
+	tx[19] = (uint8_t)(plen >> 8);
+	if (plen > 0 && payload != NULL) {
+		memcpy(tx + 20, payload, plen);
+	}
+	uint16_t icrc = hidspi_crc16(tx + 12, 8u + plen);
+	tx[20 + plen] = (uint8_t)(icrc & 0xffu);
+	tx[21 + plen] = (uint8_t)(icrc >> 8);
+	if (hidspi_xfer(tx, rx) == 0 && rx[4] != 0x80 && rx[4] != 0x00) {
+		log_hex("hidspi setfeat rx", rx, HIDSPI_FRAME_LEN, 48);
+	}
+	(void)hidspi_wait_rsp(tx, rx, "hidspi setfeat rsp", 48);
+}
+
+static void
+hidspi_send_dev_get_desc(uint8_t *tx, uint8_t *rx, uint8_t subtype, uint8_t target_iface,
+    uint16_t max_len)
+{
+	uint16_t total = 10u; /* 8B HSParserDeviceControl hdr + 2B inner CRC16 */
+	memset(tx, 0, HIDSPI_FRAME_LEN);
+	tx[4] = 0x40; /* Control */
+	tx[5] = 0xd0; /* Device Interface Id */
+	tx[10] = (uint8_t)(total & 0xffu);
+	tx[11] = (uint8_t)(total >> 8);
+	tx[12] = 0x20; /* HSParserDeviceControl GetDescriptor */
+	tx[13] = subtype; /* 1=Device, 2=Interface, 0x10=Report */
+	tx[14] = target_iface;
+	tx[15] = 0x00; /* status/reserved = 0 */
+	tx[16] = (uint8_t)(max_len & 0xffu);
+	tx[17] = (uint8_t)(max_len >> 8);
+	uint16_t icrc = hidspi_crc16(tx + 12, 8u);
+	tx[20] = (uint8_t)(icrc & 0xffu);
+	tx[21] = (uint8_t)(icrc >> 8);
+	if (hidspi_xfer(tx, rx) == 0 && rx[4] != 0x80 && rx[4] != 0x00) {
+		log_hex("hidspi devdesc rx", rx, HIDSPI_FRAME_LEN, 64);
+	}
+	(void)hidspi_wait_rsp(tx, rx, "hidspi devdesc rsp", 96);
+}
+
+#define AT_MAX_SLOTS            16u
+#define AT_DEFAULT_SENSOR_W     6458u
+#define AT_DEFAULT_SENSOR_H     13977u
+
+struct at_contact {
+	bool     active;
+	uint8_t  raw_id;
+	uint32_t x;
+	uint32_t y;
+};
+
+static struct at_contact g_contacts[AT_MAX_SLOTS];
+static uint32_t g_touch_ev_logs = 0;
+
+static void
+apple_touch_parse_boot_d9(const uint8_t *buf, size_t len)
+{
+	/* Scan 0xdb boot report for 0xd9 sub-report: d9 <w_u32_le> <h_u32_le> ... */
+	for (size_t i = 0; i + 12u < len; i++) {
+		if (buf[i] == 0x32 && buf[i + 1] == 0xdb) {
+			size_t end = i + 128u;
+			if (end > len) {
+				end = len;
+			}
+			for (size_t j = i + 8u; j + 9u <= end; j++) {
+				if (buf[j] == 0xd9 &&
+				    buf[j + 3] == 0x00 && buf[j + 4] == 0x00 &&
+				    buf[j + 7] == 0x00 && buf[j + 8] == 0x00) {
+					uint32_t w = (uint32_t)buf[j + 1] | ((uint32_t)buf[j + 2] << 8);
+					uint32_t h = (uint32_t)buf[j + 5] | ((uint32_t)buf[j + 6] << 8);
+					if (w >= 2000u && w <= 20000u && h >= 2000u && h <= 30000u) {
+						g_at.sensor_w = w;
+						g_at.sensor_h = h;
+						say("apple_touch: sensor dimensions %u x %u (flip_y=%d)\n",
+						    g_at.sensor_w, g_at.sensor_h, g_at.flip_y);
+						return;
+					}
+				}
+			}
+			break;
+		}
+	}
+	say("apple_touch: using default sensor dimensions %u x %u (flip_y=%d)\n",
+	    g_at.sensor_w, g_at.sensor_h, g_at.flip_y);
+}
+
+static bool
+apple_touch_any_active(void)
+{
+	for (uint32_t s = 0; s < AT_MAX_SLOTS; s++) {
+		if (g_contacts[s].active) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static void
+apple_touch_release_all(void)
+{
+	for (uint32_t s = 0; s < AT_MAX_SLOTS; s++) {
+		if (g_contacts[s].active) {
+			g_contacts[s].active = false;
+			hakios_touch_post(HAKIOS_TOUCH_UP, s, g_contacts[s].x, g_contacts[s].y);
+			if (g_touch_ev_logs < 24u) {
+				g_touch_ev_logs++;
+				say("apple_touch: UP(idle) slot=%u (%u,%u)\n", s, g_contacts[s].x, g_contacts[s].y);
+			}
+		}
+	}
+}
+
+static bool
+apple_touch_handle_frame(const uint8_t *frame, size_t max_len)
+{
+	if (max_len < 44u) {
+		return false;
+	}
+	if (frame[4] != 0x20u || frame[5] != 0x00u || frame[12] != 0x10u) {
+		return false;
+	}
+	uint8_t rep = frame[13];
+	if (rep != 0x43u && rep != 0x44u && rep != 0x45u) {
+		return false;
+	}
+	uint32_t plen = (uint32_t)frame[18] | ((uint32_t)frame[19] << 8);
+	if (plen < 24u || 20u + plen > max_len) {
+		return false;
+	}
+	const uint8_t *p = frame + 20u;
+	uint32_t hdr_len = (p[2] >= 24u && p[2] <= plen) ? p[2] : 24u;
+	uint32_t nfingers = p[16];
+	uint32_t fsz = (p[17] >= 24u && p[17] <= 64u) ? p[17] : 30u;
+	if (nfingers > AT_MAX_SLOTS) {
+		nfingers = AT_MAX_SLOTS;
+	}
+
+	uint32_t seen_mask = 0;
+	for (uint32_t i = 0; i < nfingers; i++) {
+		if (hdr_len + (i + 1u) * fsz > plen) {
+			break;
+		}
+		const uint8_t *f = p + hdr_len + i * fsz;
+		uint8_t raw_id = f[0];
+		uint8_t state = f[1];
+		int32_t ax = (int16_t)((uint16_t)f[4] | ((uint16_t)f[5] << 8));
+		int32_t ay = (int16_t)((uint16_t)f[6] | ((uint16_t)f[7] << 8));
+		if (ax < 0) {
+			ax = 0;
+		} else if ((uint32_t)ax > g_at.sensor_w) {
+			ax = (int32_t)g_at.sensor_w;
+		}
+		if (ay < 0) {
+			ay = 0;
+		} else if ((uint32_t)ay > g_at.sensor_h) {
+			ay = (int32_t)g_at.sensor_h;
+		}
+		uint32_t nx = (uint32_t)(((uint64_t)(uint32_t)ax * 65535u) / g_at.sensor_w);
+		uint32_t ay_adj = g_at.flip_y ? (g_at.sensor_h - (uint32_t)ay) : (uint32_t)ay;
+		uint32_t ny = (uint32_t)(((uint64_t)ay_adj * 65535u) / g_at.sensor_h);
+		bool down = (state == 3u || state == 4u);
+
+		int slot = -1;
+		for (uint32_t s = 0; s < AT_MAX_SLOTS; s++) {
+			if (g_contacts[s].active && g_contacts[s].raw_id == raw_id) {
+				slot = (int)s;
+				break;
+			}
+		}
+		if (slot < 0 && down) {
+			for (uint32_t s = 0; s < AT_MAX_SLOTS; s++) {
+				if (!g_contacts[s].active) {
+					slot = (int)s;
+					break;
+				}
+			}
+		}
+		if (slot < 0) {
+			continue;
+		}
+		if (down) {
+			seen_mask |= (1u << (uint32_t)slot);
+			if (!g_contacts[slot].active) {
+				g_contacts[slot].active = true;
+				g_contacts[slot].raw_id = raw_id;
+				g_contacts[slot].x = nx;
+				g_contacts[slot].y = ny;
+				hakios_touch_post(HAKIOS_TOUCH_DOWN, (uint32_t)slot, nx, ny);
+				if (g_touch_ev_logs < 24u) {
+					g_touch_ev_logs++;
+					say("apple_touch: DOWN slot=%d id=%u raw=(%d,%d) -> (%u,%u)\n",
+					    slot, raw_id, ax, ay, nx, ny);
+				}
+			} else {
+				g_contacts[slot].x = nx;
+				g_contacts[slot].y = ny;
+				hakios_touch_post(HAKIOS_TOUCH_MOVE, (uint32_t)slot, nx, ny);
+			}
+		} else if (g_contacts[slot].active) {
+			g_contacts[slot].active = false;
+			hakios_touch_post(HAKIOS_TOUCH_UP, (uint32_t)slot, g_contacts[slot].x, g_contacts[slot].y);
+			if (g_touch_ev_logs < 24u) {
+				g_touch_ev_logs++;
+				say("apple_touch: UP slot=%d id=%u st=%u (%u,%u)\n",
+				    slot, raw_id, state, g_contacts[slot].x, g_contacts[slot].y);
+			}
+		}
+	}
+
+	for (uint32_t s = 0; s < AT_MAX_SLOTS; s++) {
+		if (g_contacts[s].active && (seen_mask & (1u << s)) == 0u) {
+			g_contacts[s].active = false;
+			hakios_touch_post(HAKIOS_TOUCH_UP, s, g_contacts[s].x, g_contacts[s].y);
+			if (g_touch_ev_logs < 24u) {
+				g_touch_ev_logs++;
+				say("apple_touch: UP(gone) slot=%u (%u,%u)\n", s, g_contacts[s].x, g_contacts[s].y);
+			}
+		}
+	}
+	return true;
+}
+
+static void
+hidspi_probe_frames(void)
+{
+	static uint8_t htx[HIDSPI_FRAME_LEN], hrx[HIDSPI_FRAME_LEN];
+	uint32_t idle_streak = 0;
+
+	g_hidspi_seq = 0;
+	memset(g_contacts, 0, sizeof(g_contacts));
+	sleep_ms(200);
+	say("apple_touch: hidspi start aop[%u]=0x%08x\n",
+	    g_at.pin_int, gpio_read(g_at.aop_gpio, g_at.pin_int));
+
+	/* Drain initial boot packet with IDLE (0x80) and extract 0xd9 sensor dimensions */
+	memset(htx, 0, sizeof(htx));
+	htx[4] = 0x80;
+	if (hidspi_xfer(htx, hrx) == 0) {
+		log_hex("hidspi boot rx", hrx, HIDSPI_FRAME_LEN, 96);
+		apple_touch_parse_boot_d9(hrx, HIDSPI_FRAME_LEN);
+	}
+	sleep_ms(20);
+
+	/* 0. HSMDevice (iface 0xd0) descriptor queries (do NOT send 0x20, which is SUSPEND!) */
+	hidspi_send_dev_get_desc(htx, hrx, 1, 0xd0, 256); /* DeviceDescriptor */
+	hidspi_send_dev_get_desc(htx, hrx, 2, 0, 256);    /* Interface 0 (grape) */
+	hidspi_send_dev_get_desc(htx, hrx, 0x10, 0, 256); /* ReportDescriptor 0 (grape) */
+
+	/* 1. Real Apple grape wake / active scanning sequence (Corellium hx-touchd) */
+	static const uint8_t en9d[9] = { 0x9d, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+	static const uint8_t enbf[5] = { 0xbf, 0x9d, 0x81, 0x09, 0x00 };
+	static const uint8_t enaf[2] = { 0xaf, 0x00 }; /* Power State = Active */
+	hidspi_send_set_feature(htx, hrx, 0, 0x9d, en9d, sizeof(en9d));
+	hidspi_send_set_feature(htx, hrx, 0, 0xbf, enbf, sizeof(enbf));
+	hidspi_send_set_feature(htx, hrx, 0, 0xaf, enaf, sizeof(enaf));
+
+	say("apple_touch: touchscreen active! streaming HIDSPI -> /dev/hakios-touch\n");
+	spi1_init(12u); /* 2 MHz HIDSPI (~2 ms per 516B frame) */
+	memset(htx, 0, sizeof(htx));
+	htx[4] = 0x80;
+	for (;;) {
+		uint32_t cur_int = gpio_read(g_at.aop_gpio, g_at.pin_int);
+		bool int_low = ((cur_int & 1u) == 0u);
+		bool active = apple_touch_any_active();
+		if (!int_low && !active) {
+			sleep_ms(4);
+			continue;
+		}
+		if (hidspi_xfer(htx, hrx) == 0) {
+			int sync_off = -1;
+			for (int o = 0; o <= 32; o++) {
+				if (hrx[o] == 0xef &&
+				    (hrx[o + 1] == 0xbe || hrx[o + 1] == 0xbf) &&
+				    hrx[o + 2] == 0xad && hrx[o + 3] == 0xde) {
+					sync_off = o;
+					break;
+				}
+			}
+			bool handled = false;
+			if (sync_off >= 0 && hrx[sync_off + 4] == 0x20u) {
+				handled = apple_touch_handle_frame(hrx + sync_off,
+				    HIDSPI_FRAME_LEN - (size_t)sync_off);
+			}
+			if (handled) {
+				idle_streak = 0;
+			} else if (apple_touch_any_active()) {
+				idle_streak++;
+				if (idle_streak >= 30u) {
+					apple_touch_release_all();
+					idle_streak = 0;
+				}
+			}
+		}
+		cur_int = gpio_read(g_at.aop_gpio, g_at.pin_int);
+		if ((cur_int & 1u) == 0u) {
+			sleep_ms(1);
+		} else if (apple_touch_any_active()) {
+			sleep_ms(4);
+		} else {
+			sleep_ms(4);
+		}
+	}
+}
+
+static void
+apple_touch_thread(void *arg, wait_result_t wr_res)
+{
+#pragma unused(arg, wr_res)
+	DTEntry ent = NULL;
+
+	thread_set_thread_name(current_thread(), "hakios_apple_touch");
+	sleep_ms(1200);
+
+	if (SecureDTLookupEntry(NULL, "/arm-io/gpio", &ent) == kSuccess) {
+		g_at.gpio = dt_map_reg(ent, NULL, NULL);
+	}
+	ent = NULL;
+	if (SecureDTLookupEntry(NULL, "/arm-io/aop-gpio", &ent) == kSuccess) {
+		g_at.aop_gpio = dt_map_reg(ent, NULL, NULL);
+	}
+	if (SecureDTLookupEntry(NULL, "/arm-io/spi1", &g_at.spi_ent) == kSuccess) {
+		g_at.spi1 = dt_map_reg(g_at.spi_ent, NULL, NULL);
+	}
+	SecureDTLookupEntry(NULL, "/arm-io/spi1/multi-touch", &g_at.mt_ent);
+
+	if (g_at.gpio == 0 || g_at.aop_gpio == 0 || g_at.spi1 == 0 || g_at.mt_ent == NULL) {
+		say("apple_touch: missing DT/MMIO block (gpio=0x%lx aop=0x%lx spi1=0x%lx mt=%p)\n",
+		    (unsigned long)g_at.gpio, (unsigned long)g_at.aop_gpio,
+		    (unsigned long)g_at.spi1, g_at.mt_ent);
+		thread_terminate(current_thread());
+		return;
+	}
+
+	probe_dt_details();
+	probe_pmgr();
+	probe_firmware_blob();
+	dump_hw_snapshot("boot");
+
+	if (g_at.mode < 0 || g_at.steps <= 1) {
+		say("apple_touch: stopping after step 1 (mode=%d steps=%d)\n", g_at.mode, g_at.steps);
+		thread_terminate(current_thread());
+		return;
+	}
+
+	if (run_rom_probe() && g_at.steps >= 3) {
+		if (hbpp_load_profile() == 0) {
+			hidspi_probe_frames();
+		}
+	}
+	say("apple_touch: probe finished (steps=%d)\n", g_at.steps);
+	thread_terminate(current_thread());
+}
+
+void
+hakios_apple_touch_init(void)
+{
+	const struct hakios_board *board = hakios_board();
+	thread_t th = THREAD_NULL;
+
+	if (board == NULL || strcmp(board->name, "apple-d221") != 0) {
+		return;
+	}
+	g_at.mode = 1;
+	g_at.steps = 3;
+	g_at.pin_reset = GPIO_PIN_RESET_DEFAULT;
+	g_at.pin_cs = GPIO_PIN_CS_DEFAULT;
+	g_at.pin_int = AOP_PIN_INT_DEFAULT;
+	g_at.sensor_w = AT_DEFAULT_SENSOR_W;
+	g_at.sensor_h = AT_DEFAULT_SENSOR_H;
+	g_at.flip_y = 1;
+	PE_parse_boot_argn("apple_touch", &g_at.mode, sizeof(g_at.mode));
+	PE_parse_boot_argn("apple_touch_steps", &g_at.steps, sizeof(g_at.steps));
+	PE_parse_boot_argn("apple_touch_flipy", &g_at.flip_y, sizeof(g_at.flip_y));
+	if (g_at.mode == 0 || g_at.steps == 0) {
+		say("apple_touch: disabled by boot-arg (mode=%d steps=%d)\n", g_at.mode, g_at.steps);
+		return;
+	}
+	if (kernel_thread_start(apple_touch_thread, NULL, &th) == KERN_SUCCESS) {
+		thread_deallocate(th);
+	} else {
+		say("apple_touch: failed to start kernel thread\n");
+	}
+}

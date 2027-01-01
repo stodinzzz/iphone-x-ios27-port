@@ -13,4 +13,10 @@ config ADRENO_A6XX
 	  The GPU's clocks, GMU, zap shader and rings, and the service Darwin's Metal stand-in draws through
 	  (bsd/dev/board/gpu/adreno.c, the board's "gpu-a660", gpu=1).
 
+config APPLE_AGX
+	bool "Apple AGX G10P GPU (A11 iPhone X): started, and Metal's device for Darwin"
+	default y
+	help
+	  The A11's AGX G10P GPU on an iPhone X (bsd/dev/board/gpu/apple_agx.c, the board's "gpu-agx", gpu=1).
+
 endmenu

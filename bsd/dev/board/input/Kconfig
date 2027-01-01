@@ -72,4 +72,10 @@ config HAPTIC
 	help
 	  The haptic driver chip on I2C and the motor Darwin plays (bsd/dev/board/input/haptic.c, haptic=).
 
+config TOUCH_APPLE_HIDSPI
+	bool "Apple iPhone X touch screen (HIDSPI 'grape', BCM15951)"
+	default y
+	help
+	  The iPhone X's touch controller over HIDSPI on SPI1 (bsd/dev/board/input/apple_touch.c).
+
 endmenu

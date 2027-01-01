@@ -26,4 +26,10 @@ config QCOM_THERMAL
 	  policy (bsd/dev/board/power/thermal.c). Its rows are the cores' frequency block's (EPSS's or the OSM's), or SCMI's where the
 	  firmware sets them.
 
+config BUTTONS_APPLE_SMC
+	bool "Apple iPhone X buttons via SMC/SPMI (Dialog PMU)"
+	default y
+	help
+	  Power and volume keys read through the SMC/SPMI (bsd/dev/board/power/apple_smc.c, buttons=1).
+
 endmenu
