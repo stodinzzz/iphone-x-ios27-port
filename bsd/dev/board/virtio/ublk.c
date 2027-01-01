@@ -1262,3 +1262,5 @@ hakios_ublk_init(void)
 	    ublk_capacity, UBLK_SECTOR_SIZE,
 	    ublk_capacity * UBLK_SECTOR_SIZE / (1024ULL * 1024ULL));
 }
+
+uint32_t ublk_log_drain(uint8_t *dst, uint32_t max_len) { (void)dst; (void)max_len; return 0; }
